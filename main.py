@@ -28,7 +28,7 @@ FPS = 10
 # Between 0.00 - 1.00
 # Lower number leads to more garbage text
 # Higher number leads to more oversight
-OCR_THRESHOLD = 0.50
+OCR_THRESHOLD = 0.40
 
 # How sensitive the page detection mechanism is
 # Between 0.00 - 1.00
@@ -223,16 +223,30 @@ class TranslationWorker(QObject):
 
             processed = self.apply_custom_dict(text)
 
-            tokens = self.tokenizer([processed], return_tensors="pt", padding=True)
-            out = self.model.generate(
-                **tokens,
-                max_new_tokens=128,
-                num_beams=5,
-                repetition_penalty=1.2,
-                no_repeat_ngram_size=3,
-                early_stopping=True
-            )
-            translated = self.tokenizer.decode(out[0], skip_special_tokens=True)
+            chunks = self.chunk_text(processed)
+
+            translated_parts = []
+
+            for chunk in chunks:
+                if chunk in self.cache.keys():
+                    part = self.cache[chunk]
+                else:
+                    tokens = self.tokenizer(chunk, return_tensors="pt", padding=True)
+                    out = self.model.generate(
+                        **tokens,
+                        max_new_tokens=128,
+                        num_beams=3,
+                        do_sample=False,
+                        repetition_penalty=1.2,
+                        no_repeat_ngram_size=3,
+                        early_stopping=True
+                    )
+                    part = self.tokenizer.decode(out[0], skip_special_tokens=True)
+
+                    self.cache[chunk] = part
+                translated_parts.append(part)
+            
+            translated = " ".join(translated_parts)
             translated = self.fix_punctuation(text, translated)
 
             self.cache[text] = translated
@@ -247,6 +261,44 @@ class TranslationWorker(QObject):
             translated = re.sub(r"[.!?]\s*$", "", translated)
 
         return translated
+    
+    def split_sentences(self, text):
+        # Split on Chinese + English sentence punctuation
+        sentences = re.split(r'(?<=[。！？；!?;])', text)
+        
+        # Remove empty strings and strip whitespace
+        return [s.strip() for s in sentences if s.strip()]
+
+    def split_long_sentence(self, sentence, max_len=40):
+        if len(sentence) <= max_len:
+            return [sentence]
+        
+        # Split on commas if too long
+        parts = re.split(r'[，,]', sentence)
+        
+        chunks = []
+        current = ""
+
+        for part in parts:
+            if len(current) + len(part) < max_len:
+                current += part + "，"
+            else:
+                chunks.append(current.rstrip("，"))
+                current = part + "，"
+
+        if current:
+            chunks.append(current.rstrip("，"))
+
+        return chunks
+
+    def chunk_text(self, text, max_len=40):
+        sentences = self.split_sentences(text)
+        
+        final_chunks = []
+        for s in sentences:
+            final_chunks.extend(self.split_long_sentence(s, max_len))
+        
+        return final_chunks
 
 
 # ----------------------------
